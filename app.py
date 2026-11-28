@@ -1,228 +1,452 @@
-import io
 import os
-import re
+import json
 import shutil
 import subprocess
 import tempfile
-import time
-from collections import defaultdict, deque
 from pathlib import Path
+from io import BytesIO
 
-from flask import Flask, Response, jsonify, render_template_string, request, send_file
+from flask import Flask, request, jsonify, send_file, render_template_string
 from werkzeug.utils import secure_filename
 
 app = Flask(__name__)
-app.config["MAX_CONTENT_LENGTH"] = 50 * 1024 * 1024  # 50 MB
+app.config["MAX_CONTENT_LENGTH"] = 50 * 1024 * 1024  # 50 MB maximum
+
 MAT2_BIN = os.environ.get("MAT2_BIN", "mat2")
-MAX_REQUESTS_PER_HOUR = int(os.environ.get("MAX_REQUESTS_PER_HOUR", "12"))
-PROCESSING_TIMEOUT = int(os.environ.get("PROCESSING_TIMEOUT", "90"))
+EXIFTOOL_BIN = os.environ.get("EXIFTOOL_BIN", "exiftool")
+PROCESS_TIMEOUT = 90
 
-# Temporary working files are removed after each request.
-TEMP_ROOT = os.environ.get("TEMP_ROOT", tempfile.gettempdir())
-Path(TEMP_ROOT).mkdir(parents=True, exist_ok=True)
+# Shared page styling and navigation for both tools.
+COMMON_STYLE = r"""
+*{box-sizing:border-box}
+body{margin:0;background:#0c1018;color:#eef2ff;font:16px system-ui,-apple-system,Segoe UI,sans-serif}
+main{max-width:900px;margin:7vh auto;padding:24px}
+.panel{background:#151d2b;border:1px solid #273348;border-radius:22px;padding:32px;box-shadow:0 18px 60px #0004}
+h1{font-size:clamp(28px,5vw,42px);margin:0 0 8px}
+h2{margin-top:26px}
+p{color:#b7c2d8;line-height:1.6}
+nav{display:flex;gap:14px;flex-wrap:wrap;margin-bottom:24px}
+nav a{color:#a9bcff;text-decoration:none}
+nav a:hover{text-decoration:underline}
+.drop{border:2px dashed #52627d;border-radius:16px;padding:34px 18px;text-align:center;margin:24px 0;transition:.15s}
+.drop.hover{border-color:#8aa9ff;background:#1c2940}
+.drop strong{display:block;font-size:19px;margin-bottom:8px}
+button{border:0;border-radius:11px;padding:13px 20px;background:#6c8cff;color:#08101f;font-weight:700;cursor:pointer}
+button.secondary{background:#26344b;color:#e8eeff}
+button:disabled{opacity:.5;cursor:wait}
+.file{color:#e4eaff;margin:12px 0;word-break:break-word}
+.status{padding:14px;border-radius:12px;margin-top:16px;display:none;white-space:pre-wrap;overflow-wrap:anywhere}
+.status.ok{display:block;background:#12372b;color:#b6f5d6}
+.status.err{display:block;background:#40202a;color:#ffd0d9}
+small{color:#94a3bb}
+.foot{font-size:13px;margin-top:20px}
+.actions{display:flex;gap:10px;flex-wrap:wrap;margin:12px 0}
+pre{white-space:pre-wrap;word-break:break-word;background:#0b111b;border:1px solid #273348;border-radius:12px;padding:16px;overflow:auto;max-height:650px}
+.result{margin-top:22px;display:none}
+a{color:#a9bcff}
+"""
 
-# Simple per-process rate limit. For a larger public service, add a hosting-provider
-# WAF/rate limit because this in-memory limit resets on restart and is per instance.
-_rate_buckets = defaultdict(deque)
+NAV = r"""
+<nav>
+<a href="/">Metadata Remover</a>
+<a href="/metadata-viewer">Metadata Viewer</a>
+</nav>
+"""
 
-
-def client_address():
-    # On Render, REMOTE_ADDR is normally the proxy. Prefer the first forwarded
-    # address only when the app is deployed behind the platform proxy.
-    forwarded = request.headers.get("X-Forwarded-For", "")
-    if os.environ.get("TRUST_PROXY_HEADERS", "0") == "1" and forwarded:
-        return forwarded.split(",")[0].strip()
-    return request.remote_addr or "unknown"
-
-
-def enforce_rate_limit():
-    ip = client_address()
-    now = time.time()
-    bucket = _rate_buckets[ip]
-    while bucket and now - bucket[0] > 3600:
-        bucket.popleft()
-    if len(bucket) >= MAX_REQUESTS_PER_HOUR:
-        return False
-    bucket.append(now)
-    return True
-
-
-PAGE = r"""<!doctype html>
+REMOVER_PAGE = r"""
+<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="theme-color" content="#0a1220">
-<meta name="description" content="Remove hidden metadata from files before sharing them.">
 <title>Metadata Remover</title>
-<style>
-:root{color-scheme:dark;--bg:#080f1b;--panel:#111d2e;--line:#2a4059;--text:#edf4ff;--muted:#9aacc1;--blue:#77b7ff;--mint:#7ce0d4}
-*{box-sizing:border-box}body{margin:0;min-height:100vh;background:radial-gradient(ellipse at 50% 0,#172b45 0,var(--bg) 54%);color:var(--text);font:15px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}
-header{max-width:1050px;margin:auto;padding:22px 24px;display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid #ffffff10}
-.brand{display:flex;align-items:center;gap:10px;font-weight:800;font-size:17px;letter-spacing:-.4px}.mark{height:34px;width:34px;display:grid;place-items:center;border-radius:10px;background:linear-gradient(140deg,#75b6ff,#7ce0d4);color:#071321;font-weight:900}
-.pill{border:1px solid #2b4a5b;border-radius:30px;padding:6px 11px;color:#b6cbdc;font-size:11px}.dot{display:inline-block;width:7px;height:7px;border-radius:50%;background:#70e0ae;margin-right:6px}
-main{max-width:790px;margin:auto;padding:65px 22px 45px;text-align:center}.eyebrow{font-size:10px;font-weight:800;letter-spacing:2px;color:#91bff0}
-h1{font-size:clamp(40px,7vw,62px);line-height:1.05;letter-spacing:-2.8px;margin:18px 0 15px}h1 span{background:linear-gradient(90deg,#7bb8ff,#82e1d6);color:transparent;background-clip:text}
-.intro{max-width:590px;margin:0 auto;color:var(--muted);font-size:15px}
-.card{max-width:590px;margin:34px auto 0;padding:17px;background:linear-gradient(150deg,#14243a,#101a2a);border:1px solid var(--line);border-radius:18px;box-shadow:0 25px 75px #0006;text-align:left}
-.drop{padding:31px 15px;border:1px dashed #4a6683;border-radius:12px;text-align:center;background:#0b1625;cursor:pointer}.drop.over{border-color:var(--blue);background:#12243a}
-.upload{height:46px;width:46px;margin:0 auto 11px;border-radius:13px;background:#203a58;color:#91c8ff;display:grid;place-items:center;font-size:23px}
-.drop h2{font-size:17px;margin:0}.drop p{font-size:12px;color:var(--muted);margin:3px 0}.browse{border:0;background:none;color:var(--blue);text-decoration:underline;cursor:pointer;font:inherit;padding:0}
-.limit{font-size:10px;color:#7589a0;margin-top:15px;display:block}
-.file{display:flex;align-items:center;gap:11px;padding:11px;margin-top:12px;border:1px solid var(--line);border-radius:10px;background:#0a1523}.fileicon{width:35px;height:39px;border-radius:7px;background:#203a58;color:#9bcaff;font-size:9px;font-weight:900;display:grid;place-items:center}.fileinfo{min-width:0;flex:1;display:flex;flex-direction:column}.fileinfo strong{font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.fileinfo small{font-size:10px;color:#8da1b8}.remove{border:0;background:none;color:#aebed0;font-size:22px;cursor:pointer}
-button.primary{width:100%;border:0;border-radius:9px;padding:14px 17px;margin-top:15px;background:linear-gradient(100deg,#79b7ff,#79ddd2);color:#071522;font-weight:850;font-size:13px;cursor:pointer}button.primary:disabled{opacity:.4;cursor:not-allowed}
-.status{min-height:23px;padding-top:9px;text-align:center;color:#91a4ba;font-size:11px}
-.result{display:flex;align-items:center;gap:10px;margin-top:12px;padding:12px;border:1px solid #286452;border-radius:10px;background:#102a25}.check{height:26px;width:26px;border-radius:50%;background:#1b5946;display:grid;place-items:center;color:#9af0c4}.resulttext{min-width:0;flex:1;display:flex;flex-direction:column}.resulttext strong{font-size:12px}.resulttext small{color:#a0b9ad;font-size:10px;overflow:hidden;text-overflow:ellipsis}.download{padding:9px 11px;border-radius:7px;background:#8ce8bd;color:#071a13;font-size:11px;font-weight:800;text-decoration:none;white-space:nowrap}
-.trust{display:flex;justify-content:center;gap:20px;flex-wrap:wrap;margin-top:20px;color:#8b9eb3;font-size:10px}
-.how{max-width:950px;margin:0 auto;padding:30px 22px 55px}.how h2{text-align:center;font-size:23px;letter-spacing:-.5px;margin:7px 0 22px}.label{text-align:center;color:#84b4e4;font-size:10px;font-weight:800;letter-spacing:2px}
-.steps{display:grid;grid-template-columns:repeat(3,1fr);gap:13px}.step{padding:19px;border:1px solid #24364d;background:#0e1928;border-radius:12px}.num{font-size:10px;color:#83baff;font-weight:800}.step h3{font-size:14px;margin:10px 0 5px}.step p{font-size:11px;color:#91a4b9;margin:0}
-.note{max-width:900px;margin:0 auto 42px;padding:14px 17px;border:1px solid #50472e;background:#211e16;border-radius:10px;color:#c6b991;font-size:11px}.note strong{color:#f0dca7}
-footer{max-width:1050px;margin:auto;border-top:1px solid #ffffff10;padding:20px 24px 28px;display:flex;justify-content:space-between;color:#74869c;font-size:10px}
-.hidden{display:none!important}
-@media(max-width:620px){header{padding:17px}.pill{font-size:9px;padding:5px 7px}main{padding:48px 15px 35px}h1{letter-spacing:-1.8px}.card{padding:11px;margin-top:26px}.drop{padding:25px 10px}.steps{grid-template-columns:1fr}.how{padding:25px 16px 40px}.note{margin:0 15px 30px}footer{padding:18px 16px;gap:15px}}
-</style>
+<style>{{ style }}</style>
 </head>
 <body>
-<header><div class="brand"><span class="mark">M</span>Metadata Remover</div><div class="pill"><span class="dot"></span>Privacy-first processing</div></header>
-<main>
-<div class="eyebrow">YOUR FILES. YOUR PRIVACY.</div>
-<h1>Clean your files.<br><span>Keep your privacy.</span></h1>
-<p class="intro">Remove hidden metadata before sharing photos, documents, audio, and more. Your original file is never overwritten.</p>
-<section class="card">
-  <div class="drop" id="drop">
-    <div class="upload">↑</div><h2>Drop a file here</h2>
-    <p>or <button class="browse" id="browse" type="button">browse your device</button></p>
-    <span class="limit">Maximum file size: 50 MB</span>
-    <input id="picker" type="file" hidden>
-  </div>
-  <div class="file hidden" id="filebox"><div class="fileicon">FILE</div><div class="fileinfo"><strong id="filename"></strong><small id="filesize"></small></div><button class="remove" id="remove" aria-label="Remove file">×</button></div>
-  <button class="primary" id="clean" type="button" disabled>Remove metadata&nbsp; →</button>
-  <div class="status" id="status" role="status" aria-live="polite">Choose a file to get started.</div>
-  <div class="result hidden" id="result"><div class="check">✓</div><div class="resulttext"><strong>Your cleaned file is ready</strong><small id="resultname"></small></div><a class="download" id="download" href="#">Download ↓</a></div>
-</section>
-<div class="trust"><span>◇ Original stays untouched</span><span>◷ Temporary processing</span><span>⌑ No public file gallery</span></div>
-</main>
-<section class="how"><div class="label">HOW IT WORKS</div><h2>Three steps. More peace of mind.</h2><div class="steps">
-<article class="step"><span class="num">01</span><h3>Choose your file</h3><p>Select a supported file from your device. Your original file stays unchanged.</p></article>
-<article class="step"><span class="num">02</span><h3>Remove hidden data</h3><p>MAT2 processes a temporary copy on the server.</p></article>
-<article class="step"><span class="num">03</span><h3>Download and share</h3><p>Download the cleaned copy. Temporary server files are deleted after processing.</p></article>
-</div></section>
-<div class="note"><strong>Privacy reminder:</strong> Metadata removal cannot hide information visible in the file itself, such as faces, street signs, house numbers, reflections, or landmarks. Not every format or metadata type is supported. Review files before sharing.</div>
-<footer><span>© <span id="year"></span> Metadata Remover</span><span>Built for safer sharing.</span></footer>
-<script>
-const picker=document.getElementById('picker'),drop=document.getElementById('drop'),clean=document.getElementById('clean'),statusBox=document.getElementById('status');
-let chosen=null,downloadUrl=null;
-document.getElementById('year').textContent=new Date().getFullYear();
-function say(t,error=false){statusBox.textContent=t;statusBox.style.color=error?'#ff9999':'#91a4ba'}
-function size(n){return n<1048576?Math.round(n/1024)+' KB':(n/1048576).toFixed(2)+' MB'}
-function selectFile(f){if(!f)return;document.getElementById('result').classList.add('hidden');if(downloadUrl){URL.revokeObjectURL(downloadUrl);downloadUrl=null}
-if(f.size>50*1024*1024){chosen=null;clean.disabled=true;document.getElementById('filebox').classList.add('hidden');say('That file is larger than the 50 MB limit.',true);return}
-chosen=f;document.getElementById('filename').textContent=f.name;document.getElementById('filesize').textContent=size(f.size)+' · '+(f.type||'Unknown file type');document.getElementById('filebox').classList.remove('hidden');clean.disabled=false;say('Ready to clean. Your original file will not be changed.')}
-document.getElementById('browse').onclick=()=>picker.click();
-drop.onclick=e=>{if(e.target.id!=='browse')picker.click()};
-drop.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();picker.click()}};
-picker.onchange=()=>selectFile(picker.files[0]);
-['dragenter','dragover'].forEach(n=>drop.addEventListener(n,e=>{e.preventDefault();drop.classList.add('over')}));
-['dragleave','drop'].forEach(n=>drop.addEventListener(n,e=>{e.preventDefault();drop.classList.remove('over')}));
-drop.addEventListener('drop',e=>selectFile(e.dataTransfer.files[0]));
-document.getElementById('remove').onclick=()=>{chosen=null;picker.value='';clean.disabled=true;document.getElementById('filebox').classList.add('hidden');document.getElementById('result').classList.add('hidden');say('Choose a file to get started.')};
-clean.onclick=async()=>{if(!chosen)return;clean.disabled=true;clean.textContent='Cleaning file…';document.getElementById('result').classList.add('hidden');say('Uploading a temporary copy for processing…');
-const data=new FormData();data.append('file',chosen,chosen.name);
-try{const r=await fetch('/clean',{method:'POST',body:data});if(!r.ok){let msg='The server could not process this file.';try{msg=(await r.json()).error||msg}catch{}throw new Error(msg)}
-const blob=await r.blob();downloadUrl=URL.createObjectURL(blob);const disposition=r.headers.get('content-disposition')||'';const match=disposition.match(/filename="?([^";]+)"?/i);const name=match?match[1]:'cleaned-'+chosen.name;document.getElementById('resultname').textContent=name;const a=document.getElementById('download');a.href=downloadUrl;a.download=name;document.getElementById('result').classList.remove('hidden');say('Finished. Download your cleaned copy below.')
-}catch(e){say(e.message||'Something went wrong. Please try again.',true)}
-finally{clean.disabled=!chosen;clean.textContent='Remove metadata  →'}};
-</script>
-</body></html>"""
+<main><div class="panel">
+{{ nav|safe }}
+<h1>Metadata Remover</h1>
+<p>Upload a file to remove metadata when its format is supported. All file extensions are accepted; the processing engine determines whether it can clean the file.</p>
 
+<div class="drop" id="drop">
+<strong>Drop a file here</strong>
+<p>or select a file from your device</p>
+<input id="file" type="file" style="display:none">
+<button id="browse" type="button">Choose file</button>
+<div class="file" id="filename"></div>
+<small>Maximum upload size: 50 MB. Any file extension is accepted.</small>
+</div>
+
+<button id="clean" type="button" disabled>Remove metadata</button>
+<div class="status" id="status"></div>
+<p class="foot">Your original file is not changed. Uploaded files are processed in a temporary folder and removed after processing.</p>
+</div></main>
+<script>
+const fileInput=document.getElementById('file');
+const drop=document.getElementById('drop');
+const browse=document.getElementById('browse');
+const clean=document.getElementById('clean');
+const filename=document.getElementById('filename');
+const statusBox=document.getElementById('status');
+let selected=null;
+
+browse.onclick=()=>fileInput.click();
+fileInput.onchange=()=>chooseFile(fileInput.files[0]);
+
+function chooseFile(file){
+ selected=file||null;
+ filename.textContent=selected?`${selected.name} (${(selected.size/1024/1024).toFixed(2)} MB)`:'';
+ clean.disabled=!selected;
+ statusBox.className='status';
+ statusBox.textContent='';
+}
+
+drop.addEventListener('dragover',event=>{
+ event.preventDefault();
+ drop.classList.add('hover');
+});
+drop.addEventListener('dragleave',()=>{
+ drop.classList.remove('hover');
+});
+drop.addEventListener('drop',event=>{
+ event.preventDefault();
+ drop.classList.remove('hover');
+ chooseFile(event.dataTransfer.files[0]);
+});
+
+clean.onclick=async()=>{
+ if(!selected)return;
+ clean.disabled=true;
+ browse.disabled=true;
+ statusBox.className='status';
+ statusBox.textContent='Processing file…';
+
+ const formData=new FormData();
+ formData.append('file',selected);
+
+ try{
+  const response=await fetch('/clean',{method:'POST',body:formData});
+  if(!response.ok){
+   let message='The file could not be processed.';
+   try{const body=await response.json();message=body.error||message;}catch{}
+   throw new Error(message);
+  }
+
+  const blob=await response.blob();
+  const downloadUrl=URL.createObjectURL(blob);
+  const link=document.createElement('a');
+  link.href=downloadUrl;
+  link.download=response.headers.get('X-Cleaned-Filename')||selected.name;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  URL.revokeObjectURL(downloadUrl);
+
+  statusBox.className='status ok';
+  statusBox.textContent='Metadata removal completed. Your cleaned file has been downloaded.';
+ }catch(error){
+  statusBox.className='status err';
+  statusBox.textContent=error.message;
+ }finally{
+  clean.disabled=!selected;
+  browse.disabled=false;
+ }
+};
+</script>
+</body>
+</html>
+"""
+
+VIEWER_PAGE = r"""
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Metadata Viewer</title>
+<style>{{ style }}</style>
+</head>
+<body>
+<main><div class="panel">
+{{ nav|safe }}
+<h1>Metadata Viewer</h1>
+<p>Inspect metadata found inside your file. All file extensions can be selected, and the viewer will attempt to read metadata from supported formats.</p>
+
+<div class="drop" id="drop">
+<strong>Drop a file here</strong>
+<p>or select a file from your device</p>
+<input id="file" type="file" style="display:none">
+<button id="browse" type="button">Choose file</button>
+<div class="file" id="filename"></div>
+<small>Maximum upload size: 50 MB. All extensions are accepted.</small>
+</div>
+
+<button id="inspect" type="button" disabled>View metadata</button>
+<div class="status" id="status"></div>
+
+<section class="result" id="result">
+<h2>Metadata report</h2>
+<div class="actions">
+<button id="copy" type="button">Copy JSON</button>
+<button class="secondary" id="download" type="button">Download JSON report</button>
+</div>
+<div id="gps"></div>
+<pre id="output"></pre>
+</section>
+
+<p class="foot">Files are processed temporarily and are not intentionally stored. Metadata may include location, names, dates, device details, or software information.</p>
+</div></main>
+<script>
+const fileInput=document.getElementById('file');
+const drop=document.getElementById('drop');
+const browse=document.getElementById('browse');
+const inspect=document.getElementById('inspect');
+const filename=document.getElementById('filename');
+const statusBox=document.getElementById('status');
+const result=document.getElementById('result');
+const output=document.getElementById('output');
+const gpsBox=document.getElementById('gps');
+let selected=null;
+let metadataReport=null;
+
+browse.onclick=()=>fileInput.click();
+fileInput.onchange=()=>chooseFile(fileInput.files[0]);
+
+function chooseFile(file){
+ selected=file||null;
+ filename.textContent=selected?`${selected.name} (${(selected.size/1024/1024).toFixed(2)} MB)`:'';
+ inspect.disabled=!selected;
+ statusBox.className='status';
+ statusBox.textContent='';
+ result.style.display='none';
+ metadataReport=null;
+}
+
+drop.addEventListener('dragover',event=>{
+ event.preventDefault();
+ drop.classList.add('hover');
+});
+drop.addEventListener('dragleave',()=>{
+ drop.classList.remove('hover');
+});
+drop.addEventListener('drop',event=>{
+ event.preventDefault();
+ drop.classList.remove('hover');
+ chooseFile(event.dataTransfer.files[0]);
+});
+
+inspect.onclick=async()=>{
+ if(!selected)return;
+ inspect.disabled=true;
+ browse.disabled=true;
+ statusBox.className='status';
+ statusBox.textContent='Reading metadata…';
+
+ const formData=new FormData();
+ formData.append('file',selected);
+
+ try{
+  const response=await fetch('/view-metadata',{method:'POST',body:formData});
+  const data=await response.json();
+  if(!response.ok)throw new Error(data.error||'Metadata could not be read.');
+
+  metadataReport=data;
+  output.textContent=JSON.stringify(data,null,2);
+  result.style.display='block';
+  gpsBox.replaceChildren();
+
+  if(data.gps&&data.gps.latitude!==undefined&&data.gps.longitude!==undefined){
+   const lat=data.gps.latitude,lon=data.gps.longitude;
+   const link=document.createElement('a');
+   link.href=`https://www.openstreetmap.org/?mlat=${encodeURIComponent(lat)}&mlon=${encodeURIComponent(lon)}#map=16/${encodeURIComponent(lat)}/${encodeURIComponent(lon)}`;
+   link.target='_blank';
+   link.rel='noopener noreferrer';
+   link.textContent='View GPS coordinates on OpenStreetMap';
+   gpsBox.append('GPS: '+lat+', '+lon+' — ',link);
+  }
+
+  statusBox.className='status ok';
+  statusBox.textContent='Metadata extraction completed.';
+ }catch(error){
+  statusBox.className='status err';
+  statusBox.textContent=error.message;
+ }finally{
+  inspect.disabled=!selected;
+  browse.disabled=false;
+ }
+};
+
+document.getElementById('copy').onclick=async()=>{
+ if(!metadataReport)return;
+ try{
+  await navigator.clipboard.writeText(JSON.stringify(metadataReport,null,2));
+  statusBox.className='status ok';
+  statusBox.textContent='Metadata JSON copied to clipboard.';
+ }catch{
+  statusBox.className='status err';
+  statusBox.textContent='Clipboard access was unavailable. You can download the JSON report instead.';
+ }
+};
+
+document.getElementById('download').onclick=()=>{
+ if(!metadataReport)return;
+ const blob=new Blob([JSON.stringify(metadataReport,null,2)],{type:'application/json'});
+ const url=URL.createObjectURL(blob);
+ const link=document.createElement('a');
+ link.href=url;
+ link.download='metadata-report.json';
+ link.click();
+ URL.revokeObjectURL(url);
+};
+</script>
+</body>
+</html>
+"""
+
+def safe_original_filename(filename):
+    """Return a safe filename for download headers."""
+    cleaned = secure_filename(Path(filename or "uploaded-file").name)
+    return cleaned or "uploaded-file"
+
+def create_temp_upload(upload, folder_prefix):
+    """Save an uploaded file using a server-generated temporary path."""
+    temp_dir = tempfile.mkdtemp(prefix=folder_prefix)
+    path = Path(temp_dir) / "upload.bin"
+    upload.save(path)
+    return temp_dir, path
 
 @app.get("/")
 def home():
-    return render_template_string(PAGE)
+    return render_template_string(REMOVER_PAGE, style=COMMON_STYLE, nav=NAV)
 
+@app.get("/metadata-viewer")
+def metadata_viewer():
+    return render_template_string(VIEWER_PAGE, style=COMMON_STYLE, nav=NAV)
 
 @app.get("/health")
 def health():
-    return jsonify(status="ok", service="Metadata Remover")
-
+    return jsonify(status="ok")
 
 @app.post("/clean")
 def clean_file():
-    if not enforce_rate_limit():
-        return jsonify(error="Upload limit reached for this connection. Please try again later."), 429
+    upload = request.files.get("file")
+    if not upload or not upload.filename:
+        return jsonify(error="Please choose a file first."), 400
 
-    uploaded = request.files.get("file")
-    if uploaded is None or not uploaded.filename:
-        return jsonify(error="Choose a file first."), 400
-
-    filename = secure_filename(uploaded.filename)
-    if not filename or filename in {".", ".."}:
-        return jsonify(error="That filename is not valid."), 400
-
-    workdir = tempfile.mkdtemp(prefix="metadata-remover-", dir=TEMP_ROOT)
-    input_path = Path(workdir) / filename
+    original_name = safe_original_filename(upload.filename)
+    workdir, input_path = create_temp_upload(upload, "metadata-remover-")
 
     try:
-        total = 0
-        with input_path.open("wb") as output:
-            while True:
-                chunk = uploaded.stream.read(1024 * 1024)
-                if not chunk:
-                    break
-                total += len(chunk)
-                if total > app.config["MAX_CONTENT_LENGTH"]:
-                    return jsonify(error="File exceeds the 50 MB upload limit."), 413
-                output.write(chunk)
-
-        if total == 0:
-            return jsonify(error="The uploaded file is empty."), 400
-
+        # No extension whitelist. MAT2 decides whether this format is supported.
         try:
-            result = subprocess.run(
+            process = subprocess.run(
                 [MAT2_BIN, "--inplace", str(input_path)],
                 capture_output=True,
                 text=True,
-                timeout=PROCESSING_TIMEOUT,
-                check=False,
-                cwd=workdir,
-                env={**os.environ, "HOME": workdir, "TMPDIR": workdir},
+                timeout=PROCESS_TIMEOUT,
             )
         except FileNotFoundError:
-            app.logger.error("MAT2 executable was not found: %s", MAT2_BIN)
-            return jsonify(error="The metadata-removal engine is not installed on the server."), 503
+            return jsonify(error="The metadata-removal engine (MAT2) is unavailable."), 500
         except subprocess.TimeoutExpired:
-            return jsonify(error="Processing took too long. Try a smaller file."), 408
+            return jsonify(error="Processing timed out. Please try a smaller file."), 408
 
-        if result.returncode != 0 or not input_path.is_file() or input_path.stat().st_size == 0:
-            app.logger.warning("MAT2 failed for an upload (exit %s).", result.returncode)
-            return jsonify(error="This file type may not be supported or could not be cleaned."), 422
+        if process.returncode != 0:
+            detail = (process.stderr or process.stdout or "").strip()
+            message = (
+                "This format is unsupported by MAT2, or the file could not be processed. "
+                "No cleaned file was produced."
+            )
+            if detail:
+                message += " " + detail[:350]
+            return jsonify(error=message), 422
 
-        stem, suffix = os.path.splitext(filename)
-        download_name = f"{stem}-metadata-removed{suffix}"
-        file_bytes = input_path.read_bytes()
-
-        response = send_file(
-            io.BytesIO(file_bytes),
-            mimetype="application/octet-stream",
+        cleaned_data = input_path.read_bytes()
+        return send_file(
+            BytesIO(cleaned_data),
             as_attachment=True,
-            download_name=download_name,
-            max_age=0,
+            download_name=original_name,
+            mimetype="application/octet-stream",
         )
-        response.headers["Cache-Control"] = "no-store, private"
-        response.headers["X-Content-Type-Options"] = "nosniff"
-        return response
-
     finally:
-        # The response is held in memory, so the temporary directory can be
-        # removed immediately after the cleaned bytes have been read.
         shutil.rmtree(workdir, ignore_errors=True)
 
+@app.post("/view-metadata")
+def view_metadata():
+    upload = request.files.get("file")
+    if not upload or not upload.filename:
+        return jsonify(error="Please choose a file first."), 400
+
+    original_name = safe_original_filename(upload.filename)
+    workdir, input_path = create_temp_upload(upload, "metadata-viewer-")
+
+    try:
+        # ExifTool reads a wide variety of file types and returns structured JSON.
+        try:
+            process = subprocess.run(
+                [EXIFTOOL_BIN, "-json", "-G1", "-a", "-s", str(input_path)],
+                capture_output=True,
+                text=True,
+                timeout=PROCESS_TIMEOUT,
+            )
+        except FileNotFoundError:
+            return jsonify(error="The metadata-reading engine (ExifTool) is unavailable."), 500
+        except subprocess.TimeoutExpired:
+            return jsonify(error="Metadata extraction timed out."), 408
+
+        if not process.stdout.strip():
+            return jsonify(error="No readable metadata was found, or this format is unsupported."), 422
+
+        try:
+            entries = json.loads(process.stdout)
+        except json.JSONDecodeError:
+            return jsonify(error="The metadata reader returned invalid JSON."), 422
+
+        metadata = entries[0] if entries else {}
+        if not isinstance(metadata, dict):
+            return jsonify(error="The metadata reader returned an unexpected result."), 422
+
+        # Strip local temporary paths and duplicate identifying file path fields.
+        metadata = {
+            key: value
+            for key, value in metadata.items()
+            if key not in {"SourceFile", "FileName", "Directory"}
+        }
+
+        if not metadata:
+            return jsonify(error="No readable metadata was found in this file."), 422
+
+        report = {
+            "filename": original_name,
+            "metadata": metadata,
+        }
+
+        # ExifTool may provide decimal GPS values or strings. Normalize if possible.
+        latitude = metadata.get("GPSLatitude")
+        longitude = metadata.get("GPSLongitude")
+        if latitude is not None and longitude is not None:
+            try:
+                report["gps"] = {
+                    "latitude": float(latitude),
+                    "longitude": float(longitude),
+                }
+            except (TypeError, ValueError):
+                pass
+
+        return jsonify(report)
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
 
 @app.errorhandler(413)
-def too_large(_error):
-    return jsonify(error="File exceeds the 50 MB upload limit."), 413
+def upload_too_large(_error):
+    return jsonify(error="The file is too large. Maximum upload size is 50 MB."), 413
 
+@app.errorhandler(400)
+def bad_request(_error):
+    return jsonify(error="The upload request was invalid. Please try again."), 400
 
 if __name__ == "__main__":
-    port = int(os.environ.get("PORT", "5000"))
-    app.run(host="0.0.0.0", port=port, debug=False)
+    app.run(
+        host="0.0.0.0",
+        port=int(os.environ.get("PORT", "5000")),
+        debug=False,
+    )
