@@ -308,11 +308,15 @@ def safe_original_filename(filename):
     cleaned = secure_filename(Path(filename or "uploaded-file").name)
     return cleaned or "uploaded-file"
 
-def create_temp_upload(upload, folder_prefix):
-    """Save an uploaded file using a server-generated temporary path."""
+def create_temp_upload(upload, folder_prefix, original_name):
+    """Save the upload while preserving its sanitized filename and extension."""
     temp_dir = tempfile.mkdtemp(prefix=folder_prefix)
-    path = Path(temp_dir) / "upload.bin"
+
+    safe_name = safe_original_filename(original_name)
+    path = Path(temp_dir) / safe_name
+
     upload.save(path)
+
     return temp_dir, path
 
 @app.get("/")
@@ -334,7 +338,9 @@ def clean_file():
         return jsonify(error="Please choose a file first."), 400
 
     original_name = safe_original_filename(upload.filename)
-    workdir, input_path = create_temp_upload(upload, "metadata-remover-")
+    workdir, input_path = create_temp_upload(
+    upload, "metadata-remover-", original_name
+)
 
     try:
         # No extension whitelist. MAT2 decides whether this format is supported.
@@ -377,7 +383,9 @@ def view_metadata():
         return jsonify(error="Please choose a file first."), 400
 
     original_name = safe_original_filename(upload.filename)
-    workdir, input_path = create_temp_upload(upload, "metadata-viewer-")
+    workdir, input_path = create_temp_upload(
+    upload, "metadata-viewer-", original_name
+)
 
     try:
         # ExifTool reads a wide variety of file types and returns structured JSON.
